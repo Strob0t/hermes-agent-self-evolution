@@ -183,6 +183,28 @@ def _build_style_instructions() -> Optional[str]:
     )
 
 
+def _proposer_max_chars(skill: dict, config: EvolutionConfig) -> int:
+    """Return the proposer body limit and warn when it can break the growth limit."""
+    body_len = len(skill["body"])
+    budget = config.proposer_growth_budget
+    max_chars = max(1, int(body_len * (1 + budget)))
+    console.print(f"Proposer max_chars: {max_chars} (body {body_len}, budget +{budget * 100:g}%)")
+    if budget >= config.max_prompt_growth:
+        console.print(
+            f"[yellow]⚠ proposer_growth_budget {budget:g} >= max_prompt_growth "
+            f"{config.max_prompt_growth:g}: proposals can fail the growth limit[/yellow]"
+        )
+    baseline_len = len(skill["raw"])
+    max_full = len(reassemble_skill(skill["frontmatter"], "")) + max_chars
+    growth = (max_full - baseline_len) / max(1, baseline_len)
+    if growth > config.max_prompt_growth:
+        console.print(
+            f"[yellow]⚠ Frontmatter + max_chars = {max_full} chars, growth {growth:+.1%} "
+            f"exceeds max_prompt_growth {config.max_prompt_growth:+.1%}[/yellow]"
+        )
+    return max_chars
+
+
 def evolve(
     skill_name: Optional[str] = None,
     iterations: int = 10,
@@ -363,13 +385,14 @@ def evolve(
             max_metric_calls=max(1, iterations) * max(1, len(valset)) + len(valset),
             reflection_lm=reflection_lm,
         )
-        if style_instructions is not None:
-            # The built-in proposer applies additional_instructions to every proposal.
-            from dspy.teleprompt.gepa import InstructionProposer
+        from dspy.teleprompt.gepa import InstructionProposer
 
-            gepa_kwargs["instruction_proposer"] = InstructionProposer(
-                additional_instructions=style_instructions
-            )
+        # GEPA catches proposer exceptions (an over-limit ValidationError
+        # included) and skips that candidate, so the run continues.
+        gepa_kwargs["instruction_proposer"] = InstructionProposer(
+            additional_instructions=style_instructions,
+            max_chars=_proposer_max_chars(skill, config),
+        )
         optimizer = gepa(**gepa_kwargs)
     else:
         console.print("[yellow]GEPA not available, falling back to MIPROv2[/yellow]")

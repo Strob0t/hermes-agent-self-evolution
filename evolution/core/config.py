@@ -1,5 +1,6 @@
 """Configuration and hermes-agent repo discovery."""
 
+import math
 import os
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -29,7 +30,13 @@ class EvolutionConfig:
     max_skill_size: int = 15_000  # 15KB default
     max_tool_desc_size: int = 500  # chars
     max_param_desc_size: int = 200  # chars
-    max_prompt_growth: float = 0.2  # 20% max growth over baseline
+    max_prompt_growth: float = field(
+        default_factory=lambda: _env_fraction("EVOLUTION_MAX_PROMPT_GROWTH", 0.2)
+    )  # 20% max growth over baseline
+    # Body growth that the GEPA proposer may produce (InstructionProposer max_chars).
+    proposer_growth_budget: float = field(
+        default_factory=lambda: _env_fraction("EVOLUTION_PROPOSER_GROWTH_BUDGET", 0.15)
+    )
 
     # Eval dataset
     eval_dataset_size: int = 20  # Total examples to generate
@@ -45,6 +52,20 @@ class EvolutionConfig:
     # Output
     output_dir: Path = field(default_factory=lambda: Path("./output"))
     create_pr: bool = True
+
+
+def _env_fraction(name: str, default: float) -> float:
+    """Read a non-negative finite float from env var ``name``, or return ``default``."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number like 0.2, got {raw!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {raw!r}")
+    return value
 
 
 def _discover_hermes_agent_path() -> Optional[Path]:

@@ -28,7 +28,9 @@ def provider(tmp_path, monkeypatch):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
             messages = json.dumps(body.get("messages", []))
-            if "optimizer" in body["model"]:
+            if "optimizer" in body["model"] and "shortened_instruction" in messages:
+                content = json.dumps({"shortened_instruction": "# Demo\nAnswer the task correctly, still too long."})
+            elif "optimizer" in body["model"]:
                 content = json.dumps({"new_instruction": "# Demo\nAnswer the task correctly, directly and concisely."})
             elif "correctness" in messages and "procedure_following" in messages:
                 correctness = 0.9 if "Answer the task correctly" in messages else 0.8

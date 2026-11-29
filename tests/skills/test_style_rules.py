@@ -94,7 +94,7 @@ def test_cli_gepa_unchanged_without_env(provider, monkeypatch):
     seen = _capture_gepa(monkeypatch)
     result = CliRunner().invoke(module.main, args)
     assert result.exit_code == 0, result.output
-    assert "instruction_proposer" not in seen
+    assert seen["instruction_proposer"].additional_instructions is None
     assert "Style rules:" not in result.output
 
 
@@ -106,5 +106,5 @@ def test_cli_missing_file_uses_default_and_warns(provider, monkeypatch):
     seen = _capture_gepa(monkeypatch)
     result = CliRunner().invoke(module.main, args)
     assert result.exit_code == 0, result.output
-    assert "instruction_proposer" not in seen
+    assert seen["instruction_proposer"].additional_instructions is None
     assert "Style rules file missing or unreadable" in result.output
