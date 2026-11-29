@@ -188,7 +188,10 @@ def _proposer_max_chars(skill: dict, config: EvolutionConfig) -> int:
     body_len = len(skill["body"])
     budget = config.proposer_growth_budget
     max_chars = max(1, int(body_len * (1 + budget)))
-    console.print(f"Proposer max_chars: {max_chars} (body {body_len}, budget +{budget * 100:g}%)")
+    console.print(
+        f"Proposer max_chars: {max_chars} (body {body_len}, budget +{budget * 100:g}%), "
+        f"shorten attempts {config.shorten_attempts}, target ratio {config.shorten_target_ratio:g}"
+    )
     if budget >= config.max_prompt_growth:
         console.print(
             f"[yellow]⚠ proposer_growth_budget {budget:g} >= max_prompt_growth "
@@ -385,13 +388,15 @@ def evolve(
             max_metric_calls=max(1, iterations) * max(1, len(valset)) + len(valset),
             reflection_lm=reflection_lm,
         )
-        from dspy.teleprompt.gepa import InstructionProposer
+        from evolution.core.length_proposer import LengthBoundedInstructionProposer
 
         # GEPA catches proposer exceptions (an over-limit ValidationError
         # included) and skips that candidate, so the run continues.
-        gepa_kwargs["instruction_proposer"] = InstructionProposer(
+        gepa_kwargs["instruction_proposer"] = LengthBoundedInstructionProposer(
             additional_instructions=style_instructions,
             max_chars=_proposer_max_chars(skill, config),
+            max_shorten_attempts=config.shorten_attempts,
+            shorten_target_ratio=config.shorten_target_ratio,
         )
         optimizer = gepa(**gepa_kwargs)
     else:

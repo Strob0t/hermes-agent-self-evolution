@@ -38,6 +38,14 @@ class EvolutionConfig:
         default_factory=lambda: _env_fraction("EVOLUTION_PROPOSER_GROWTH_BUDGET", 0.15)
     )
 
+    # Bounded shorten loop of the GEPA proposer.
+    shorten_attempts: int = field(
+        default_factory=lambda: _env_int("EVOLUTION_SHORTEN_ATTEMPTS", 3, minimum=1)
+    )
+    shorten_target_ratio: float = field(
+        default_factory=lambda: _env_ratio("EVOLUTION_SHORTEN_TARGET_RATIO", 0.85, 0.5, 1.0)
+    )
+
     # Eval dataset
     eval_dataset_size: int = 20  # Total examples to generate
     train_ratio: float = 0.5
@@ -65,6 +73,34 @@ def _env_fraction(name: str, default: float) -> float:
         raise ValueError(f"{name} must be a number like 0.2, got {raw!r}") from None
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"{name} must be a finite number >= 0, got {raw!r}")
+    return value
+
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    """Read an int >= ``minimum`` from env var ``name``, or return ``default``."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {raw!r}")
+    return value
+
+
+def _env_ratio(name: str, default: float, low: float, high: float) -> float:
+    """Read a finite float in ``low..high`` from env var ``name``, or return ``default``."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number like {default}, got {raw!r}") from None
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f"{name} must be between {low} and {high}, got {raw!r}")
     return value
 
 
