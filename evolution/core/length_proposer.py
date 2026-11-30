@@ -45,9 +45,11 @@ class LengthBoundedInstructionProposer(InstructionProposer):
             return self._instruction_validator.validate_python(draft)
         except ValidationError:
             if self.compress is None:
+                logger.info("shorten skipped: no compress module")
                 raise
 
         target = int(self.max_chars * self.shorten_target_ratio)
+        logger.info("shorten start: draft %d chars (limit %d, target %d)", len(draft), self.max_chars, target)
         current = draft
         error: ValidationError | None = None
         for attempt in range(1, self.max_shorten_attempts + 1):
@@ -55,14 +57,29 @@ class LengthBoundedInstructionProposer(InstructionProposer):
                 shortened = self.compress(
                     instruction=current, length_limit=self._shorten_request(current, target)
                 ).shortened_instruction
-            logger.info(
-                "shorten attempt %d: %d -> %d chars (limit %d)",
-                attempt, len(current), len(shortened), self.max_chars,
-            )
             try:
-                return self._instruction_validator.validate_python(shortened)
+                accepted = self._instruction_validator.validate_python(shortened)
             except ValidationError as exc:
+                accepted = None
                 error = exc
-                if len(shortened) < len(current):
-                    current = shortened
+            if accepted is not None:
+                result = "accepted"
+            elif len(shortened) > len(current):
+                result = "grew"
+            elif len(shortened) == len(current):
+                result = "unchanged"
+            else:
+                result = "still_too_long"
+            logger.info(
+                "shorten attempt %d/%d: %d -> %d chars (limit %d, target %d) result=%s",
+                attempt, self.max_shorten_attempts, len(current), len(shortened), self.max_chars, target, result,
+            )
+            if accepted is not None:
+                return accepted
+            if len(shortened) < len(current):
+                current = shortened
+        logger.info(
+            "shorten failed: best %d chars after %d attempts (limit %d)",
+            len(current), self.max_shorten_attempts, self.max_chars,
+        )
         raise error

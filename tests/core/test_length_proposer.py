@@ -9,6 +9,13 @@ from pydantic import ValidationError
 from evolution.core.length_proposer import LengthBoundedInstructionProposer
 
 MAX_CHARS = 100
+LOGGER = "evolution.core.length_proposer"
+
+
+@pytest.fixture(autouse=True)
+def _propagate_evolution_logs(monkeypatch):
+    # main() sets propagate False on "evolution"; caplog listens on the root logger.
+    monkeypatch.setattr(logging.getLogger("evolution"), "propagate", True)
 
 
 class FakeCompress:
@@ -39,8 +46,8 @@ def test_accepted_on_attempt_2(caplog):
     assert proposer._enforce_length("x" * 150) == "z" * 80
     assert len(proposer.compress.calls) == 2
     assert proposer.compress.calls[1][0] == "y" * 120
-    assert "shorten attempt 1: 150 -> 120 chars (limit 100)" in caplog.text
-    assert "shorten attempt 2: 120 -> 80 chars (limit 100)" in caplog.text
+    assert "shorten attempt 1/3: 150 -> 120 chars (limit 100, target 85) result=still_too_long" in caplog.text
+    assert "shorten attempt 2/3: 120 -> 80 chars (limit 100, target 85) result=accepted" in caplog.text
 
 
 def test_accepted_on_attempt_3():
@@ -86,3 +93,46 @@ def test_custom_attempts_and_ratio():
 def test_invalid_settings_raise(kwargs):
     with pytest.raises(ValueError):
         LengthBoundedInstructionProposer(max_chars=MAX_CHARS, **kwargs)
+
+
+def _messages(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == LOGGER]
+
+
+def test_log_reasons_grew_unchanged_still_too_long_and_failed(caplog):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    proposer = _proposer("y" * 200, "x" * 150, "y" * 120)
+    with pytest.raises(ValidationError):
+        proposer._enforce_length("x" * 150)
+    assert _messages(caplog) == [
+        "shorten start: draft 150 chars (limit 100, target 85)",
+        "shorten attempt 1/3: 150 -> 200 chars (limit 100, target 85) result=grew",
+        "shorten attempt 2/3: 150 -> 150 chars (limit 100, target 85) result=unchanged",
+        "shorten attempt 3/3: 150 -> 120 chars (limit 100, target 85) result=still_too_long",
+        "shorten failed: best 120 chars after 3 attempts (limit 100)",
+    ]
+
+
+def test_log_accepted_has_no_failed_line(caplog):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    proposer = _proposer("z" * 90)
+    assert proposer._enforce_length("x" * 150) == "z" * 90
+    assert _messages(caplog) == [
+        "shorten start: draft 150 chars (limit 100, target 85)",
+        "shorten attempt 1/3: 150 -> 90 chars (limit 100, target 85) result=accepted",
+    ]
+
+
+def test_log_valid_draft_has_no_shorten_lines(caplog):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    _proposer()._enforce_length("short")
+    assert _messages(caplog) == []
+
+
+def test_log_skipped_without_compress(caplog):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    proposer = _proposer()
+    proposer.compress = None
+    with pytest.raises(ValidationError):
+        proposer._enforce_length("x" * 150)
+    assert _messages(caplog) == ["shorten skipped: no compress module"]

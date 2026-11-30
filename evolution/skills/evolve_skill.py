@@ -7,6 +7,7 @@ Usage:
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -671,6 +672,19 @@ def _evolve_folder(paths: list, max_concurrent: int, opts: dict):
         raise click.ClickException("Failed: " + ", ".join(failed))
 
 
+def _setup_evolution_logging() -> None:
+    """Send INFO lines of the "evolution" logger to stderr; root and dspy loggers stay unchanged."""
+    log = logging.getLogger("evolution")
+    if log.handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+
 @click.command()
 @click.option("--skill", default=None, help="Name of the skill to evolve (looked up in hermes-agent repo)")
 @click.option("--skill-path", default=None, help="Path to a SKILL.md, a skill directory, or a folder of skills; comma-separate several paths")
@@ -693,6 +707,7 @@ def _evolve_folder(paths: list, max_concurrent: int, opts: dict):
 def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, apply,
          eval_only, candidate_path, skill_path, max_concurrent):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
+    _setup_evolution_logging()
     if not skill and not skill_path:
         raise click.UsageError("Provide --skill or --skill-path")
     if eval_only and apply:
