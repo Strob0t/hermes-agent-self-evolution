@@ -47,6 +47,9 @@ python -m evolution.skills.evolve_skill \
     --skill github-code-review \
     --iterations 10 \
     --eval-source sessiondb
+
+# Score only (no optimizer): baseline alone, or baseline vs. a candidate SKILL.md
+python -m evolution.skills.evolve_skill --skill github-code-review --eval-only [--candidate-path path/to/SKILL.md]
 ```
 
 ## Provider Configuration

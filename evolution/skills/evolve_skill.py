@@ -5,6 +5,7 @@ Usage:
     python -m evolution.skills.evolve_skill --skill arxiv --eval-source golden --dataset datasets/skills/arxiv/
 """
 
+import hashlib
 import json
 import os
 import re
@@ -141,6 +142,24 @@ def _evaluate_holdout(holdout_examples, baseline_module, optimized_module, judge
     return baseline_scores, evolved_scores, holdout_errors
 
 
+def _evaluate_baseline_only(holdout_examples, baseline_module, judge_metric, lm):
+    """Score the baseline once; the evolved side reuses the same scores (eval-only without candidate)."""
+    scores = []
+    errors = 0
+    for i, ex in enumerate(holdout_examples):
+        with dspy.context(lm=lm):
+            try:
+                scores.append(judge_metric(ex, baseline_module(task_input=ex.task_input)))
+            except Exception as exc:
+                scores.append(0.0)
+                errors += 1
+                console.print(f"  [yellow]holdout example {i}: baseline failed ({type(exc).__name__})[/yellow]")
+    console.print(f"  Holdout errors: baseline={errors}, evolved={errors}")
+    if scores and errors == len(scores):
+        raise click.ClickException("holdout evaluation failed for all examples")
+    return scores, list(scores), {"baseline": errors, "evolved": errors}
+
+
 STYLE_RULES_MAX_CHARS = 12000
 
 
@@ -220,6 +239,8 @@ def evolve(
     dry_run: bool = False,
     skill_path: Optional[str] = None,
     apply: bool = False,
+    eval_only: bool = False,
+    candidate_path: Optional[str] = None,
 ):
     """Main evolution function — orchestrates the full optimization loop."""
 
@@ -324,27 +345,12 @@ def evolve(
     if not all_pass:
         console.print("[yellow]⚠ Baseline skill has constraint violations — proceeding anyway[/yellow]")
 
-    # ── 4. Set up DSPy + GEPA optimizer ─────────────────────────────────
-    console.print(f"\n[bold]Configuring optimizer[/bold]")
-    console.print(f"  Optimizer: GEPA ({iterations} iterations)")
-    console.print(f"  Optimizer model: {optimizer_model}")
-    console.print(f"  Eval model: {eval_model}")
-
     # Configure DSPy
     lm = make_lm(eval_model)
     dspy.configure(lm=lm)
 
     # Create the baseline skill module
     baseline_module = SkillModule(skill["body"])
-
-    # Prepare DSPy examples
-    trainset = dataset.to_dspy_examples("train")
-    valset = dataset.to_dspy_examples("val")
-
-    # ── 5. Run GEPA optimization ────────────────────────────────────────
-    console.print(f"\n[bold cyan]Running GEPA optimization ({iterations} iterations)...[/bold cyan]\n")
-
-    start_time = time.time()
 
     judge = LLMJudge(config)
 
@@ -363,93 +369,131 @@ def evolve(
             pred._evolution_grade_key = key
         return pred._evolution_grade.composite
 
-    def optimization_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
-        candidate = reassemble_skill(skill["frontmatter"], pred.skill_text)
-        violations = [c for c in validator.validate_all(candidate, "skill", baseline_text=skill["raw"]) if not c.passed]
-        if violations:
-            score = 0.0
-            feedback = "Hard constraints failed; repair these before optimizing quality: " + "; ".join(
-                f"{c.constraint_name}: {c.message}" for c in violations
-            )
+    candidate_file = None
+    candidate_sha256 = None
+    if eval_only:
+        console.print("\nMode: eval-only (no optimization)", markup=False, highlight=False, soft_wrap=True)
+        elapsed = 0.0
+        if candidate_path:
+            candidate_file = Path(candidate_path).expanduser().resolve()
+            candidate_sha256 = hashlib.sha256(candidate_file.read_bytes()).hexdigest()
+            candidate = load_skill(candidate_file)
+            console.print(f"Candidate: {candidate_file} sha256={candidate_sha256} body={len(candidate['body'])} chars",
+                          markup=False, highlight=False, soft_wrap=True)
+            optimized_module = SkillModule(candidate["body"])
+            evolved_body = candidate["body"]
+            evolved_full = candidate["raw"]
         else:
-            score = judge_metric(gold, pred, trace)
-            feedback = getattr(getattr(pred, "_evolution_grade", None), "feedback", "") or f"Quality score: {score}. Preserve required behavior."
-        if pred_name is not None:
-            return dspy.Prediction(score=score, feedback=feedback)
-        return score
-
-    reflection_lm = make_lm(optimizer_model)
-    style_instructions = _build_style_instructions()
-    gepa = getattr(dspy, "GEPA", None)
-    if gepa is not None:
-        gepa_kwargs = dict(
-            metric=optimization_metric,
-            # Bound the budget by metric calls, not optimizer steps.
-            max_metric_calls=max(1, iterations) * max(1, len(valset)) + len(valset),
-            reflection_lm=reflection_lm,
-        )
-        from evolution.core.length_proposer import LengthBoundedInstructionProposer
-
-        # GEPA catches proposer exceptions (an over-limit ValidationError
-        # included) and skips that candidate, so the run continues.
-        gepa_kwargs["instruction_proposer"] = LengthBoundedInstructionProposer(
-            additional_instructions=style_instructions,
-            max_chars=_proposer_max_chars(skill, config),
-            max_shorten_attempts=config.shorten_attempts,
-            shorten_target_ratio=config.shorten_target_ratio,
-        )
-        optimizer = gepa(**gepa_kwargs)
+            optimized_module = baseline_module
+            evolved_body = skill["body"]
+            evolved_full = skill["raw"]
     else:
-        console.print("[yellow]GEPA not available, falling back to MIPROv2[/yellow]")
-        # MIPROv2 has no single parameter to inject mandatory proposal
-        # instructions, so the style section is not applied to this fallback.
-        if style_instructions is not None:
-            console.print(
-                "[yellow]⚠ Style rules not applied: MIPROv2 fallback has no instruction parameter[/yellow]"
+        # ── 4. Set up DSPy + GEPA optimizer ─────────────────────────────────
+        console.print(f"\n[bold]Configuring optimizer[/bold]")
+        console.print(f"  Optimizer: GEPA ({iterations} iterations)")
+        console.print(f"  Optimizer model: {optimizer_model}")
+        console.print(f"  Eval model: {eval_model}")
+
+        # Prepare DSPy examples
+        trainset = dataset.to_dspy_examples("train")
+        valset = dataset.to_dspy_examples("val")
+
+        # ── 5. Run GEPA optimization ────────────────────────────────────────
+        console.print(f"\n[bold cyan]Running GEPA optimization ({iterations} iterations)...[/bold cyan]\n")
+
+        start_time = time.time()
+
+        def optimization_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+            candidate = reassemble_skill(skill["frontmatter"], pred.skill_text)
+            violations = [c for c in validator.validate_all(candidate, "skill", baseline_text=skill["raw"]) if not c.passed]
+            if violations:
+                score = 0.0
+                feedback = "Hard constraints failed; repair these before optimizing quality: " + "; ".join(
+                    f"{c.constraint_name}: {c.message}" for c in violations
+                )
+            else:
+                score = judge_metric(gold, pred, trace)
+                feedback = getattr(getattr(pred, "_evolution_grade", None), "feedback", "") or f"Quality score: {score}. Preserve required behavior."
+            if pred_name is not None:
+                return dspy.Prediction(score=score, feedback=feedback)
+            return score
+
+        reflection_lm = make_lm(optimizer_model)
+        style_instructions = _build_style_instructions()
+        gepa = getattr(dspy, "GEPA", None)
+        if gepa is not None:
+            gepa_kwargs = dict(
+                metric=optimization_metric,
+                # Bound the budget by metric calls, not optimizer steps.
+                max_metric_calls=max(1, iterations) * max(1, len(valset)) + len(valset),
+                reflection_lm=reflection_lm,
             )
-        optimizer = dspy.MIPROv2(
-            metric=optimization_metric,
-            prompt_model=reflection_lm,
-            task_model=lm,
-            auto="light",
-        )
-    with _phase(phases, "optimize"):
-        optimized_module = optimizer.compile(
-            baseline_module,
-            trainset=trainset,
-            valset=valset,
-        )
+            from evolution.core.length_proposer import LengthBoundedInstructionProposer
 
-    elapsed = time.time() - start_time
-    console.print(f"\n  Optimization completed in {elapsed:.1f}s")
+            # GEPA catches proposer exceptions (an over-limit ValidationError
+            # included) and skips that candidate, so the run continues.
+            gepa_kwargs["instruction_proposer"] = LengthBoundedInstructionProposer(
+                additional_instructions=style_instructions,
+                max_chars=_proposer_max_chars(skill, config),
+                max_shorten_attempts=config.shorten_attempts,
+                shorten_target_ratio=config.shorten_target_ratio,
+            )
+            optimizer = gepa(**gepa_kwargs)
+        else:
+            console.print("[yellow]GEPA not available, falling back to MIPROv2[/yellow]")
+            # MIPROv2 has no single parameter to inject mandatory proposal
+            # instructions, so the style section is not applied to this fallback.
+            if style_instructions is not None:
+                console.print(
+                    "[yellow]⚠ Style rules not applied: MIPROv2 fallback has no instruction parameter[/yellow]"
+                )
+            optimizer = dspy.MIPROv2(
+                metric=optimization_metric,
+                prompt_model=reflection_lm,
+                task_model=lm,
+                auto="light",
+            )
+        with _phase(phases, "optimize"):
+            optimized_module = optimizer.compile(
+                baseline_module,
+                trainset=trainset,
+                valset=valset,
+            )
 
-    # ── 6. Extract evolved skill text ───────────────────────────────────
-    # The optimized module's instructions contain the evolved skill text
-    evolved_body = optimized_module.skill_text
-    evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
+        elapsed = time.time() - start_time
+        console.print(f"\n  Optimization completed in {elapsed:.1f}s")
+
+        # ── 6. Extract evolved skill text ───────────────────────────────────
+        # The optimized module's instructions contain the evolved skill text
+        evolved_body = optimized_module.skill_text
+        evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
 
     # ── 7. Validate evolved skill ───────────────────────────────────────
-    console.print(f"\n[bold]Validating evolved skill[/bold]")
-    evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=skill["raw"])
-    if run_tests:
-        test_result = validator.run_test_suite(repo)
-        evolved_constraints.append(test_result)
-    all_pass = True
-    for c in evolved_constraints:
-        icon = "✓" if c.passed else "✗"
-        color = "green" if c.passed else "red"
-        console.print(f"  [{color}]{icon} {c.constraint_name}[/{color}]: {c.message}")
-        if not c.passed:
-            all_pass = False
+    if eval_only and candidate_file is None:
+        # The evolved text is the baseline; its constraints were reported in step 3.
+        all_pass = all(c.passed for c in baseline_constraints)
+    else:
+        console.print(f"\n[bold]Validating evolved skill[/bold]")
+        evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=skill["raw"])
+        if run_tests:
+            test_result = validator.run_test_suite(repo)
+            evolved_constraints.append(test_result)
+        all_pass = True
+        for c in evolved_constraints:
+            icon = "✓" if c.passed else "✗"
+            color = "green" if c.passed else "red"
+            console.print(f"  [{color}]{icon} {c.constraint_name}[/{color}]: {c.message}")
+            if not c.passed:
+                all_pass = False
 
-    if not all_pass:
-        console.print("[red]✗ Evolved skill FAILED constraints — not deploying[/red]")
-        # Still save for inspection
-        output_path = Path("output") / skill_name / "evolved_FAILED.md"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(evolved_full)
-        console.print(f"  Saved failed variant to {output_path}")
-        raise click.ClickException("Evolved skill failed hard constraints")
+        if not all_pass:
+            console.print("[red]✗ Evolved skill FAILED constraints — not deploying[/red]")
+            # Still save for inspection
+            output_path = Path("output") / skill_name / "evolved_FAILED.md"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(evolved_full)
+            console.print(f"  Saved failed variant to {output_path}")
+            raise click.ClickException("Evolved skill failed hard constraints")
 
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
     console.print(f"\n[bold]Evaluating on holdout set ({len(dataset.holdout)} examples)[/bold]")
@@ -457,8 +501,12 @@ def evolve(
     holdout_examples = dataset.to_dspy_examples("holdout")
 
     with _phase(phases, "holdout"):
-        baseline_scores, evolved_scores, holdout_errors = _evaluate_holdout(
-            holdout_examples, baseline_module, optimized_module, judge_metric, lm)
+        if eval_only and candidate_file is None:
+            baseline_scores, evolved_scores, holdout_errors = _evaluate_baseline_only(
+                holdout_examples, baseline_module, judge_metric, lm)
+        else:
+            baseline_scores, evolved_scores, holdout_errors = _evaluate_holdout(
+                holdout_examples, baseline_module, optimized_module, judge_metric, lm)
 
     avg_baseline = sum(baseline_scores) / max(1, len(baseline_scores))
     avg_evolved = sum(evolved_scores) / max(1, len(evolved_scores))
@@ -505,6 +553,9 @@ def evolve(
     metrics = {
         "skill_name": skill_name,
         "timestamp": timestamp,
+        "mode": "eval-only" if eval_only else "optimize",
+        "candidate_path": str(candidate_file) if candidate_file else None,
+        "candidate_sha256": candidate_sha256,
         "iterations": iterations,
         "optimizer_model": optimizer_model,
         "eval_model": eval_model,
@@ -528,7 +579,7 @@ def evolve(
         "tokens": {"total": _sum_tokens(_merge_tokens(phases)), "by_model": _merge_tokens(phases)},
     }
     (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    if apply and improvement > 0 and all_pass:
+    if apply and not eval_only and improvement > 0 and all_pass:
         metrics["applied"] = _apply_evolved(found, skill["raw"], evolved_full)
         (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
     print(f"METRICS_PATH={output_dir / 'metrics.json'}")
@@ -635,12 +686,21 @@ def _evolve_folder(paths: list, max_concurrent: int, opts: dict):
 @click.option("--run-tests", is_flag=True, help="Run full pytest suite as constraint gate")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 @click.option("--apply", is_flag=True, help="Replace source SKILL.md only when holdout improves and constraints pass")
+@click.option("--eval-only", is_flag=True, help="Score the baseline (and --candidate-path) on the holdout; no optimizer runs")
+@click.option("--candidate-path", default=None, help="Full SKILL.md (with frontmatter) to score against the baseline; needs --eval-only")
 @click.option("--max-concurrent", default=4, type=click.IntRange(min=1), envvar="EVOLUTION_MAX_CONCURRENT",
               show_default=True, help="Max parallel evolutions when --skill-path is a folder of skills; the rest queue")
-def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, apply, skill_path, max_concurrent):
+def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, apply,
+         eval_only, candidate_path, skill_path, max_concurrent):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     if not skill and not skill_path:
         raise click.UsageError("Provide --skill or --skill-path")
+    if eval_only and apply:
+        raise click.UsageError("--eval-only cannot be used with --apply")
+    if candidate_path and not eval_only:
+        raise click.UsageError("--candidate-path needs --eval-only")
+    if candidate_path and not Path(candidate_path).expanduser().is_file():
+        raise click.UsageError(f"--candidate-path file not found: {candidate_path}")
     if skill_path:
         # ponytail: comma split, so a path containing a comma is unsupported
         paths = [Path(x.strip()).expanduser().resolve() for x in skill_path.split(",") if x.strip()]
@@ -648,7 +708,8 @@ def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_mod
             _evolve_folder(paths, max_concurrent, dict(
                 iterations=iterations, eval_source=eval_source, dataset_path=dataset_path,
                 optimizer_model=optimizer_model, eval_model=eval_model, hermes_repo=hermes_repo,
-                run_tests=run_tests, dry_run=dry_run, apply=apply))
+                run_tests=run_tests, dry_run=dry_run, apply=apply,
+                eval_only=eval_only, candidate_path=candidate_path))
             return
     evolve(
         skill_name=skill,
@@ -662,6 +723,8 @@ def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_mod
         dry_run=dry_run,
         skill_path=skill_path,
         apply=apply,
+        eval_only=eval_only,
+        candidate_path=candidate_path,
     )
 
 
