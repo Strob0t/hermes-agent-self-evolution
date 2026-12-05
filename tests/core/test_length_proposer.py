@@ -47,7 +47,7 @@ def test_accepted_on_attempt_2(caplog):
     assert len(proposer.compress.calls) == 2
     assert proposer.compress.calls[1][0] == "y" * 120
     assert "shorten attempt 1/3: 150 -> 120 chars (limit 100, target 85) result=still_too_long" in caplog.text
-    assert "shorten attempt 2/3: 120 -> 80 chars (limit 100, target 85) result=accepted" in caplog.text
+    assert "shorten attempt 2/3: 120 -> 80 chars (limit 100, target 70) result=accepted" in caplog.text
 
 
 def test_accepted_on_attempt_3():
@@ -89,7 +89,8 @@ def test_custom_attempts_and_ratio():
 
 
 @pytest.mark.parametrize("kwargs", [{"max_shorten_attempts": 0}, {"shorten_target_ratio": 0.4},
-                                    {"shorten_target_ratio": 1.1}])
+                                    {"shorten_target_ratio": 1.1}, {"shorten_ratio_step": -0.01},
+                                    {"shorten_ratio_step": 0.31}])
 def test_invalid_settings_raise(kwargs):
     with pytest.raises(ValueError):
         LengthBoundedInstructionProposer(max_chars=MAX_CHARS, **kwargs)
@@ -107,8 +108,8 @@ def test_log_reasons_grew_unchanged_still_too_long_and_failed(caplog):
     assert _messages(caplog) == [
         "shorten start: draft 150 chars (limit 100, target 85)",
         "shorten attempt 1/3: 150 -> 200 chars (limit 100, target 85) result=grew",
-        "shorten attempt 2/3: 150 -> 150 chars (limit 100, target 85) result=unchanged",
-        "shorten attempt 3/3: 150 -> 120 chars (limit 100, target 85) result=still_too_long",
+        "shorten attempt 2/3: 150 -> 150 chars (limit 100, target 70) result=unchanged",
+        "shorten attempt 3/3: 150 -> 120 chars (limit 100, target 55) result=still_too_long",
         "shorten failed: best 120 chars after 3 attempts (limit 100)",
     ]
 
@@ -136,3 +137,39 @@ def test_log_skipped_without_compress(caplog):
     with pytest.raises(ValidationError):
         proposer._enforce_length("x" * 150)
     assert _messages(caplog) == ["shorten skipped: no compress module"]
+
+
+def test_targets_drop_per_attempt_and_later_requests_are_stricter():
+    proposer = _proposer("y" * 130, "y" * 120, "y" * 110)
+    with pytest.raises(ValidationError):
+        proposer._enforce_length("x" * 150)
+    texts = [text for _, text in proposer.compress.calls]
+    assert f"at most {int(MAX_CHARS * 0.85)} characters" in texts[0]
+    assert "compact list" not in texts[0]
+    assert f"at most {int(MAX_CHARS * 0.70)} characters" in texts[1]
+    assert "previous attempt removed only 20 characters" in texts[1]
+    assert "not enough" in texts[1]
+    assert "hard limit is 100 characters" in texts[1]
+    assert "compact list" in texts[1]
+    assert "merge rules that say the same thing" in texts[1]
+    assert "drop all examples and explanations" in texts[1]
+    assert "keep every distinct rule" in texts[1]
+    assert f"at most {int(MAX_CHARS * 0.55)} characters" in texts[2]
+    assert "previous attempt removed only 10 characters" in texts[2]
+
+
+def test_target_ratio_never_below_half():
+    proposer = _proposer(*(["y" * 120] * 6), max_shorten_attempts=6)
+    with pytest.raises(ValidationError):
+        proposer._enforce_length("x" * 150)
+    targets = [proposer._target(k) for k in range(1, 7)]
+    assert targets == [85, 70, 55, 50, 50, 50]
+    for text in [text for _, text in proposer.compress.calls][3:]:
+        assert "at most 50 characters" in text
+
+
+def test_zero_ratio_step_keeps_target():
+    proposer = _proposer("y" * 130, "y" * 120, "y" * 110, shorten_ratio_step=0.0)
+    with pytest.raises(ValidationError):
+        proposer._enforce_length("x" * 150)
+    assert all("at most 85 characters" in text for _, text in proposer.compress.calls)
